@@ -7,7 +7,8 @@ on:
   #    (e.g. v1.1.0) in the "tag" input. Both the build and the release are
   #    pinned to that tag regardless of which branch/ref the run is dispatched on.
   # Dry run: `gh workflow run release.yml -f tag=main -f publish=false` builds every
-  # artifact (kept as workflow artifacts for 7 days) from any ref and publishes nothing.
+  # artifact (kept as workflow artifacts for 7 days) from any ref and publishes nothing;
+  # its engines report the commit in their name.
   workflow_dispatch:
     inputs:
       tag:
@@ -71,6 +72,13 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.tag }}
+
+      # A dry run's engine names its commit ("Endspiel 2.4.1-dev [1a2b3c4d5e]"), so it is told
+      # apart from another build of the same version (endspiel-live drops another engine's evals).
+      - name: Name the dry run's commit
+        if: ${{ !inputs.publish }}
+        shell: bash
+        run: echo "ENDSPIEL_BUILD_ID=$(git rev-parse --short=10 HEAD)" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
