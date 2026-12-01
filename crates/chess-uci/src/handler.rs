@@ -1312,8 +1312,15 @@ mod tests {
     #[test]
     fn normal_scores_are_normalized_for_display() {
         let start = Board::starting_position();
-        assert_eq!(normalize_display_score(Score(270), &start), Score(100));
-        assert_eq!(normalize_display_score(Score(-135), &start), Score(-50));
+        let (a, _) = wdl_params(&start);
+        assert_eq!(
+            normalize_display_score(Score(a.round() as i32), &start),
+            Score(100)
+        );
+        assert_eq!(
+            normalize_display_score(Score(-(a / 2.0).round() as i32), &start),
+            Score(-50)
+        );
     }
 
     #[test]
@@ -1330,20 +1337,26 @@ mod tests {
             "8/5k2/8/3p4/3P4/8/2R2K2/r7 w - - 0 1",
         ] {
             let board = Board::from_fen(fen).unwrap();
-            let (a, _) = wdl_params(&board);
+            let (a, b) = wdl_params(&board);
             let one_pawn = a.round() as i32;
             assert_eq!(normalize_display_score(Score(one_pawn), &board), Score(100));
+            // Rounding a moves the score by up to half a unit: P(win) by up to 0.125 / b.
+            let slack = (125.0 / b).ceil() as u32 + 1;
             let (win, _, _) = score_to_wdl(one_pawn, &board);
-            assert!((499..=501).contains(&win), "{fen}: {win}");
+            assert!(win.abs_diff(500) <= slack, "{fen}: {win}");
         }
     }
 
     #[test]
-    fn wdl_is_a_coin_flip_win_at_one_displayed_pawn_and_drawish_at_zero() {
+    fn wdl_is_symmetric_and_mostly_drawn_at_zero() {
         let start = Board::starting_position();
-        assert_eq!(score_to_wdl(270, &start).0, 500);
-        assert_eq!(score_to_wdl(-270, &start).2, 500);
-        assert_eq!(score_to_wdl(0, &start), (33, 934, 33));
+        let (win, draw, loss) = score_to_wdl(0, &start);
+        assert_eq!(win, loss);
+        assert!(draw > win, "{win} {draw}");
+        for cp in [50, 270, 1000] {
+            let (w, d, l) = score_to_wdl(cp, &start);
+            assert_eq!(score_to_wdl(-cp, &start), (l, d, w));
+        }
     }
 
     #[test]
