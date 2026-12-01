@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use chess_common::{Board, Move, Score};
+use chess_common::{Board, Move, PieceKind, Score};
 use chess_engine::search::PersistentHistory;
 use chess_engine::{Engine, InfoCallback, InfoKind, SearchInfo, SearchParams};
 
@@ -12,28 +12,62 @@ use crate::protocol::{
     GoParams, ScoreBound, UciCommand, UciInfo, UciOptionDef, UciOptionType, UciResponse,
 };
 
-/// WDL model on internal scores: P(win) = sigmoid((s − a) / b) and
-/// P(loss) = sigmoid((−s − a) / b), so `WDL_A` is a 50% win chance and the
-/// displayed cp unit (100 cp = `WDL_A`, Stockfish's convention).
-/// Re-fit on self-play SPRT games after each net promotion with endspiel-tools
-/// `scripts/wdl_fit_pgn.py`. Net 7ea9e2d4: 0.20M positions, 30+0.3 UHO self-play (5+0.05 gave 320 / 120).
-const WDL_A: f64 = 270.0;
-const WDL_B: f64 = 80.0;
+/// WDL model on internal scores, by the material on the board (Stockfish's
+/// form): P(win) = sigmoid((s − a) / b) and P(loss) = sigmoid((−s − a) / b),
+/// with a = p_a(m) and b = p_b(m) cubic polynomials in m = clamp(material,
+/// 17, 78) / 58 (pawn 1, knight and bishop 3, rook 5, queen 9, both sides).
+/// So a is a 50% win chance at that material and the displayed cp unit there
+/// (100 cp = a, Stockfish's convention): a displayed +1.00 is a 50% win in
+/// the middlegame and in the endgame alike.
+/// Re-fit on self-play games after each net promotion with endspiel-tools
+/// `scripts/wdl_fit_pgn.py --material`. Net 7ea9e2d4: 0.20M positions, 30+0.3
+/// UHO self-play, one pair for every material (a = 270, b = 80).
+const WDL_AS: [f64; 4] = [0.0, 0.0, 0.0, 270.0];
+const WDL_BS: [f64; 4] = [0.0, 0.0, 0.0, 80.0];
+
+/// The material on the board, both sides (pawn 1, knight and bishop 3, rook 5, queen 9).
+fn material(board: &Board) -> i32 {
+    const VALUES: [(PieceKind, i32); 5] = [
+        (PieceKind::Pawn, 1),
+        (PieceKind::Knight, 3),
+        (PieceKind::Bishop, 3),
+        (PieceKind::Rook, 5),
+        (PieceKind::Queen, 9),
+    ];
+    board
+        .pieces
+        .iter()
+        .map(|side| {
+            VALUES
+                .iter()
+                .map(|&(kind, value)| side[kind as usize].count() as i32 * value)
+                .sum::<i32>()
+        })
+        .sum()
+}
+
+/// The WDL model's (a, b) for the material on `board`.
+fn wdl_params(board: &Board) -> (f64, f64) {
+    let m = f64::from(material(board).clamp(17, 78)) / 58.0;
+    let poly = |c: &[f64; 4]| ((c[0] * m + c[1]) * m + c[2]) * m + c[3];
+    (poly(&WDL_AS), poly(&WDL_BS))
+}
 
 const ENGINE_NAME: &str = "Endspiel";
 
-/// Convert a centipawn score to WDL in millipawns (0–1000, summing to 1000).
-fn score_to_wdl(cp: i32) -> (u32, u32, u32) {
+/// Convert an internal score on `board` to WDL in millipawns (0–1000, summing to 1000).
+fn score_to_wdl(cp: i32, board: &Board) -> (u32, u32, u32) {
+    let (a, b) = wdl_params(board);
     let s = cp as f64;
-    let p_win = 1.0 / (1.0 + (-(s - WDL_A) / WDL_B).exp());
-    let p_loss = 1.0 / (1.0 + ((s + WDL_A) / WDL_B).exp());
+    let p_win = 1.0 / (1.0 + (-(s - a) / b).exp());
+    let p_loss = 1.0 / (1.0 + ((s + a) / b).exp());
     let win = (p_win * 1000.0).round() as u32;
     let loss = (p_loss * 1000.0).round() as u32;
     let draw = 1000u32.saturating_sub(win + loss);
     (win, draw, loss)
 }
 
-fn normalize_display_score(score: Score) -> Score {
+fn normalize_display_score(score: Score, board: &Board) -> Score {
     if score.is_mate() {
         return score;
     }
@@ -42,7 +76,8 @@ fn normalize_display_score(score: Score) -> Score {
         return Score(display_score);
     }
 
-    Score((score.centipawns() as f64 * 100.0 / WDL_A).round() as i32)
+    let (a, _) = wdl_params(board);
+    Score((score.centipawns() as f64 * 100.0 / a).round() as i32)
 }
 
 const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -100,7 +135,7 @@ fn uci_info_line(
         }
     };
     let wdl = if show_wdl && !info.score.is_mate() {
-        Some(score_to_wdl(info.score.centipawns()))
+        Some(score_to_wdl(info.score.centipawns(), board))
     } else {
         None
     };
@@ -108,7 +143,7 @@ fn uci_info_line(
         depth: Some(info.depth),
         seldepth: Some(info.seldepth),
         multipv,
-        score: Some(normalize_display_score(info.score)),
+        score: Some(normalize_display_score(info.score, board)),
         nodes: Some(info.nodes),
         time: Some(info.time_ms),
         pv: info
@@ -1193,8 +1228,8 @@ fn send_response(response: &UciResponse) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_position, normalize_display_score, opening_variety_active, score_to_wdl,
-        validated_ponder_move,
+        build_position, material, normalize_display_score, opening_variety_active, score_to_wdl,
+        validated_ponder_move, wdl_params,
     };
     use chess_common::{Board, Move, Score};
     use chess_engine::syzygy::{TB_LOSS_SCORE, TB_WIN_SCORE};
@@ -1276,24 +1311,55 @@ mod tests {
 
     #[test]
     fn normal_scores_are_normalized_for_display() {
-        assert_eq!(normalize_display_score(Score(270)), Score(100));
-        assert_eq!(normalize_display_score(Score(-135)), Score(-50));
+        let start = Board::starting_position();
+        assert_eq!(normalize_display_score(Score(270), &start), Score(100));
+        assert_eq!(normalize_display_score(Score(-135), &start), Score(-50));
+    }
+
+    #[test]
+    fn material_counts_both_sides() {
+        assert_eq!(material(&Board::starting_position()), 78);
+        let rook_ending = Board::from_fen("8/5k2/8/3p4/3P4/8/2R2K2/r7 w - - 0 1").unwrap();
+        assert_eq!(material(&rook_ending), 12);
+    }
+
+    #[test]
+    fn a_displayed_pawn_is_a_coin_flip_at_any_material() {
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "8/5k2/8/3p4/3P4/8/2R2K2/r7 w - - 0 1",
+        ] {
+            let board = Board::from_fen(fen).unwrap();
+            let (a, _) = wdl_params(&board);
+            let one_pawn = a.round() as i32;
+            assert_eq!(normalize_display_score(Score(one_pawn), &board), Score(100));
+            let (win, _, _) = score_to_wdl(one_pawn, &board);
+            assert!((499..=501).contains(&win), "{fen}: {win}");
+        }
     }
 
     #[test]
     fn wdl_is_a_coin_flip_win_at_one_displayed_pawn_and_drawish_at_zero() {
-        assert_eq!(score_to_wdl(270).0, 500);
-        assert_eq!(score_to_wdl(-270).2, 500);
-        assert_eq!(score_to_wdl(0), (33, 934, 33));
+        let start = Board::starting_position();
+        assert_eq!(score_to_wdl(270, &start).0, 500);
+        assert_eq!(score_to_wdl(-270, &start).2, 500);
+        assert_eq!(score_to_wdl(0, &start), (33, 934, 33));
     }
 
     #[test]
     fn syzygy_scores_are_mapped_to_human_facing_display_values() {
-        assert_eq!(normalize_display_score(Score(TB_WIN_SCORE)), Score(3_000));
-        assert_eq!(normalize_display_score(Score(TB_LOSS_SCORE)), Score(-3_000));
-        assert_eq!(normalize_display_score(Score(2)), Score(20));
-        assert_eq!(normalize_display_score(Score(-2)), Score(-20));
-        assert_eq!(normalize_display_score(Score(0)), Score(0));
+        let start = Board::starting_position();
+        assert_eq!(
+            normalize_display_score(Score(TB_WIN_SCORE), &start),
+            Score(3_000)
+        );
+        assert_eq!(
+            normalize_display_score(Score(TB_LOSS_SCORE), &start),
+            Score(-3_000)
+        );
+        assert_eq!(normalize_display_score(Score(2), &start), Score(20));
+        assert_eq!(normalize_display_score(Score(-2), &start), Score(-20));
+        assert_eq!(normalize_display_score(Score(0), &start), Score(0));
     }
 
     #[test]
