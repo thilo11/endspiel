@@ -19,8 +19,8 @@ use crate::protocol::{
 /// So a is a 50% win chance at that material and the displayed cp unit there
 /// (100 cp = a, Stockfish's convention): a displayed +1.00 is a 50% win in
 /// the middlegame and in the endgame alike.
-/// Re-fit on self-play games after each net promotion with endspiel-tools
-/// `scripts/wdl_fit_pgn.py --material`. Net 7ea9e2d4: 1.45M positions, 30+0.3
+/// Re-fit on self-play games after each net promotion, by the material on the
+/// board. Net 7ea9e2d4: 1.45M positions, 30+0.3
 /// UHO self-play (2026-12-01): a = 288..362, b = 76..129 over the material.
 const WDL_AS: [f64; 4] = [-169.42115069, 577.38606366, -614.13654612, 497.00311963];
 const WDL_BS: [f64; 4] = [80.69249020, -141.83484136, 98.13288467, 57.07038671];

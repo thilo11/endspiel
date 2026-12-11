@@ -13,7 +13,6 @@
 │   └── chess-uci/                # UCI protocol handler
 ├── tests/                        # end-to-end UCI tests against the built binary (release only)
 ├── android/oex/                  # Open Exchange engine APK wrapper (see its README)
-├── docs/wcc26/                   # WCC 2026 positions where Endspiel disagrees with Stockfish 19 (EPD + findings)
 ├── scripts/                      # build & setup helpers (Android, PGO, Syzygy download)
 └── assets/                       # Gitignored — local resources
 ```
